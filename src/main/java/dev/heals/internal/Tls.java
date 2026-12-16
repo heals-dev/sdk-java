@@ -20,6 +20,7 @@ import java.security.Provider;
 import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -32,6 +33,8 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509ExtendedTrustManager;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
+import org.bouncycastle.cert.CertException;
+import org.bouncycastle.cert.X509CRLHolder;
 import org.bouncycastle.cert.X509CertificateHolder;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
@@ -39,6 +42,8 @@ import org.bouncycastle.jsse.provider.BouncyCastleJsseProvider;
 import org.bouncycastle.openssl.PEMKeyPair;
 import org.bouncycastle.openssl.PEMParser;
 import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
+import org.bouncycastle.operator.OperatorCreationException;
+import org.bouncycastle.operator.jcajce.JcaContentVerifierProviderBuilder;
 import org.bouncycastle.tls.crypto.impl.jcajce.JcaTlsCryptoProvider;
 
 /**
@@ -146,10 +151,171 @@ public final class Tls {
      * chain to the CA, match the host name, and carry healerId as a URI SAN.
      */
     public static SslContext client(Material m, String healerId) throws GeneralSecurityException, IOException {
+        return client(m, healerId, null);
+    }
+
+    /**
+     * The same, and with crlFile (null for none) the healer's certificate must
+     * not be revoked: see {@link #notRevoked}. The file is read on every
+     * handshake, so a CRL replaced on disk applies from the next connection.
+     */
+    public static SslContext client(Material m, String healerId, Path crlFile) throws GeneralSecurityException, IOException {
         SSLContext ctx = SSLContext.getInstance(PROTOCOL, BCJSSE);
         ctx.init(keyManagers(m).getKeyManagers(),
-                new TrustManager[] {new HealerTrust(trustManager(m.roots()), healerId)}, new SecureRandom());
+                new TrustManager[] {new HealerTrust(trustManager(m.roots()), healerId, m.roots(), crlFile)}, new SecureRandom());
         return profile(ctx, true, ClientAuth.NONE, GROUPS);
+    }
+
+    /** How deep a chain from the healer's certificate to a pinned CA may be. */
+    static final int MAX_CHAIN = 8;
+
+    /**
+     * Checks the healer's chain (as the peer sent it, already verified by
+     * PKIX) against the CRLs in crlFile, as of now. Every chain from the
+     * healer's certificate to a pinned CA is tried; one that passes is
+     * enough, otherwise the first one's error is thrown. In a chain, the
+     * healer's certificate needs a CRL from its issuer in the file, and each
+     * intermediate CA below the pinned one is checked against its issuer's
+     * CRL when the file holds one. A CRL must be signed by that issuer and
+     * not be past its next update. A file that can't be read or parsed fails
+     * the check: revocation is never skipped.
+     */
+    public static void notRevoked(Path crlFile, X509Certificate[] presented, X509Certificate[] roots, Instant now)
+            throws CertificateException {
+        if (presented == null || presented.length == 0) {
+            throw new CertificateException("revocation: no server certificate");
+        }
+        List<X509CRLHolder> crls;
+        try {
+            crls = readCrls(crlFile);
+        } catch (IOException | RuntimeException e) {
+            throw new CertificateException("revocation: CRL: " + e.getMessage(), e);
+        }
+        List<List<X509Certificate>> chains = new ArrayList<>();
+        List<X509Certificate> start = new ArrayList<>();
+        start.add(presented[0]);
+        chains(start, presented, roots, chains);
+        if (chains.isEmpty()) {
+            throw new CertificateException("revocation: no chain to the CA");
+        }
+        CertificateException first = null;
+        for (List<X509Certificate> chain : chains) {
+            try {
+                chainNotRevoked(crls, chain, now);
+                return;
+            } catch (CertificateException e) {
+                if (first == null) {
+                    first = e;
+                }
+            }
+        }
+        throw first;
+    }
+
+    /** Every chain from path's last certificate up to a pinned CA, through the certificates the peer sent. */
+    private static void chains(List<X509Certificate> path, X509Certificate[] presented, X509Certificate[] roots,
+            List<List<X509Certificate>> out) {
+        if (path.size() > MAX_CHAIN || out.size() >= MAX_CHAIN) {
+            return;
+        }
+        X509Certificate cert = path.get(path.size() - 1);
+        for (X509Certificate root : roots) {
+            if (issued(root, cert)) {
+                List<X509Certificate> done = new ArrayList<>(path);
+                done.add(root);
+                out.add(done);
+            }
+        }
+        for (int i = 1; i < presented.length; i++) {
+            X509Certificate ca = presented[i];
+            if (!path.contains(ca) && issued(ca, cert)) {
+                List<X509Certificate> next = new ArrayList<>(path);
+                next.add(ca);
+                chains(next, presented, roots, out);
+            }
+        }
+    }
+
+    /** Whether issuer's subject is cert's issuer and issuer's key verifies cert. */
+    private static boolean issued(X509Certificate issuer, X509Certificate cert) {
+        if (!issuer.getSubjectX500Principal().equals(cert.getIssuerX500Principal())) {
+            return false;
+        }
+        try {
+            cert.verify(issuer.getPublicKey(), BC);
+            return true;
+        } catch (GeneralSecurityException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Checks each certificate of chain but the last (the pinned CA) against the first CRL from its issuer. */
+    private static void chainNotRevoked(List<X509CRLHolder> crls, List<X509Certificate> chain, Instant now)
+            throws CertificateException {
+        for (int i = 0; i < chain.size() - 1; i++) {
+            X509Certificate cert = chain.get(i);
+            X509Certificate issuer = chain.get(i + 1);
+            String what = i == 0 ? "the healer certificate" : "the intermediate CA " + Text.log(cert.getSubjectX500Principal().getName());
+            byte[] issuerName = issuer.getSubjectX500Principal().getEncoded();
+            X509CRLHolder crl = null;
+            for (X509CRLHolder c : crls) {
+                try {
+                    if (java.util.Arrays.equals(c.getIssuer().getEncoded(), issuerName)) {
+                        crl = c;
+                        break;
+                    }
+                } catch (IOException e) {
+                    // an issuer name that can't be encoded matches nothing
+                }
+            }
+            if (crl == null) {
+                if (i == 0) {
+                    throw new CertificateException("revocation: the CRL is not from the healer certificate's issuer");
+                }
+                continue;
+            }
+            try {
+                if (!crl.isSignatureValid(new JcaContentVerifierProviderBuilder().setProvider(BC).build(issuer.getPublicKey()))) {
+                    throw new CertificateException("revocation: CRL signature: not valid");
+                }
+            } catch (OperatorCreationException | CertException | RuntimeException e) {
+                throw new CertificateException("revocation: CRL signature: " + e.getMessage(), e);
+            }
+            if (crl.getNextUpdate() != null && now.isAfter(crl.getNextUpdate().toInstant())) {
+                throw new CertificateException("revocation: the CRL expired at " + crl.getNextUpdate().toInstant());
+            }
+            if (crl.getRevokedCertificate(cert.getSerialNumber()) != null) {
+                throw new CertificateException("revocation: " + what + " is revoked");
+            }
+        }
+    }
+
+    /** Reads crlFile as the link will: an error if it holds no CRL that can be parsed. */
+    public static void checkCrlFile(Path crlFile) throws IOException {
+        readCrls(crlFile);
+    }
+
+    /** The CRLs in path: PEM blocks, each an X509 CRL, or else one DER CRL. */
+    static List<X509CRLHolder> readCrls(Path path) throws IOException {
+        byte[] data = Files.readAllBytes(path);
+        String head = new String(data, 0, Math.min(data.length, 64), StandardCharsets.US_ASCII).stripLeading();
+        if (!head.startsWith("-----BEGIN")) {
+            return List.of(new X509CRLHolder(data));
+        }
+        List<X509CRLHolder> out = new ArrayList<>();
+        try (Reader r = new java.io.InputStreamReader(new java.io.ByteArrayInputStream(data), StandardCharsets.US_ASCII);
+                PEMParser p = new PEMParser(r)) {
+            for (Object o; (o = p.readObject()) != null; ) {
+                if (!(o instanceof X509CRLHolder crl)) {
+                    throw new IOException("a PEM " + o.getClass().getSimpleName() + " block, not an X509 CRL");
+                }
+                out.add(crl);
+            }
+        }
+        if (out.isEmpty()) {
+            throw new IOException("no CRL found");
+        }
+        return out;
     }
 
     /**
@@ -209,10 +375,14 @@ public final class Tls {
     static final class HealerTrust extends X509ExtendedTrustManager {
         private final X509ExtendedTrustManager pkix;
         private final String healerId;
+        private final X509Certificate[] roots;
+        private final Path crlFile;
 
-        HealerTrust(X509ExtendedTrustManager pkix, String healerId) {
+        HealerTrust(X509ExtendedTrustManager pkix, String healerId, X509Certificate[] roots, Path crlFile) {
             this.pkix = pkix;
             this.healerId = healerId;
+            this.roots = roots;
+            this.crlFile = crlFile;
         }
 
         private void identity(X509Certificate[] chain, SSLSession hs) throws CertificateException {
@@ -231,6 +401,9 @@ public final class Tls {
         public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
             pkix.checkServerTrusted(chain, authType, engine);
             identity(chain, engine == null ? null : engine.getHandshakeSession());
+            if (crlFile != null) {
+                notRevoked(crlFile, chain, roots, Instant.now());
+            }
         }
 
         @Override

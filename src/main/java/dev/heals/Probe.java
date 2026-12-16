@@ -147,7 +147,7 @@ public final class Probe implements AutoCloseable {
         lc.maxBackoff = cfg.maxBackoff;
         if (cfg.tls != null) {
             ClientTls t = cfg.tls;
-            lc.tls = () -> Tls.client(t.material, t.healerId);
+            lc.tls = () -> Tls.client(t.material, t.healerId, t.crlFile);
         }
         link = new Link(lc);
         link.start();

@@ -36,10 +36,14 @@ class TlsTest {
     }
 
     static Link link(String addr, Tls.Material probe) {
+        return link(addr, probe, null);
+    }
+
+    static Link link(String addr, Tls.Material probe, Path crl) {
         Link.Config c = new Link.Config();
         c.addr = addr;
         c.patient = "checkout";
-        c.tls = () -> Tls.client(probe, Tls.HEALER_ID);
+        c.tls = () -> Tls.client(probe, Tls.HEALER_ID, crl);
         c.minBackoff = Duration.ofMillis(100);
         c.maxBackoff = Duration.ofMillis(200);
         c.welcomeTimeout = Duration.ofSeconds(5);
@@ -141,5 +145,109 @@ class TlsTest {
                 l.close();
             }
         }
+    }
+
+    // ---- Revocation (CRL) -------------------------------------------------------------
+
+    /** Whether the link comes up against healer with crl. */
+    boolean upWith(Setup s, Path crl) throws Exception {
+        try (FakeHealer h = new FakeHealer(s.healer(), List.of("SecP384r1MLKEM1024"))) {
+            Link l = link("localhost:" + h.port(), s.probe(), crl);
+            try {
+                return ready(l, Duration.ofSeconds(4));
+            } finally {
+                l.close();
+            }
+        }
+    }
+
+    @Test
+    void aRevokedHealerCertificateIsRefusedAndTheCrlIsReadOnEveryConnection() throws Exception {
+        TestPki pki = new TestPki(TestPki.Alg.MLDSA87, dir);
+        Path[] h = pki.leaf("healer", true, Tls.HEALER_ID);
+        Path[] p = pki.leaf("probe", false, PATIENT_ID);
+        Setup s = new Setup(Tls.load(h[0], h[1], pki.caFile()), Tls.load(p[0], p[1], pki.caFile()));
+        Path crl = dir.resolve("ca.crl");
+        java.nio.file.Files.writeString(crl, pki.crl(java.time.Instant.now().plusSeconds(3600), java.math.BigInteger.valueOf(999)));
+        try (FakeHealer healer = new FakeHealer(s.healer(), List.of("SecP384r1MLKEM1024"))) {
+            Link l = link("localhost:" + healer.port(), s.probe(), crl);
+            try {
+                assertTrue(ready(l, Duration.ofSeconds(10)), "a CRL that doesn't list the healer lets it in");
+                // Revoked meanwhile: the next connection reads the new CRL and is refused.
+                java.nio.file.Files.writeString(crl, pki.crl(java.time.Instant.now().plusSeconds(3600), TestPki.serial(h[0])));
+                int hellos = healer.hellos.size();
+                healer.hangUp();
+                Thread.sleep(2000);
+                assertEquals(hellos, healer.hellos.size(), "no session with a revoked healer");
+                assertTrue(!l.stats().status().equals("ready"));
+            } finally {
+                l.close();
+            }
+        }
+    }
+
+    @Test
+    void aCrlThatCantBeTrustedFailsTheConnection() throws Exception {
+        TestPki pki = new TestPki(TestPki.Alg.P384, dir);
+        Path[] h = pki.leaf("healer", true, Tls.HEALER_ID);
+        Path[] p = pki.leaf("probe", false, PATIENT_ID);
+        Setup s = new Setup(Tls.load(h[0], h[1], pki.caFile()), Tls.load(p[0], p[1], pki.caFile()));
+        java.time.Instant later = java.time.Instant.now().plusSeconds(3600);
+
+        Path expired = dir.resolve("expired.crl");
+        java.nio.file.Files.writeString(expired, pki.crl(java.time.Instant.now().minusSeconds(5)));
+        assertTrue(!upWith(s, expired), "a CRL past its next update");
+
+        Path other = dir.resolve("other");
+        java.nio.file.Files.createDirectories(other);
+        Path foreign = dir.resolve("foreign.crl");
+        java.nio.file.Files.writeString(foreign, new TestPki(TestPki.Alg.P384, other).crl(later));
+        assertTrue(!upWith(s, foreign), "a CRL from another CA");
+
+        Path gone = dir.resolve("gone.crl");
+        assertTrue(!upWith(s, gone), "a CRL that can't be read");
+        java.nio.file.Files.writeString(gone, "not a CRL");
+        assertTrue(!upWith(s, gone), "a CRL that can't be parsed");
+
+        Path good = dir.resolve("good.crl");
+        java.nio.file.Files.writeString(good, pki.crl(later));
+        assertTrue(upWith(s, good), "the same setup with a good CRL connects");
+        // DER works too.
+        Path der = dir.resolve("good.der");
+        java.nio.file.Files.write(der, Tls.readCrls(good).get(0).getEncoded());
+        assertTrue(upWith(s, der), "a DER CRL");
+    }
+
+    @Test
+    void anIntermediateCaItsIssuerRevokedIsRefused() throws Exception {
+        TestPki root = new TestPki(TestPki.Alg.P384, dir);
+        Path interDir = dir.resolve("inter");
+        java.nio.file.Files.createDirectories(interDir);
+        TestPki inter = new TestPki(TestPki.Alg.P384, interDir, root, "heals test intermediate");
+        Path[] h = inter.leaf("healer", true, Tls.HEALER_ID);
+        Path[] p = root.leaf("probe", false, PATIENT_ID);
+        Setup s = new Setup(Tls.load(h[0], h[1], root.caFile()), Tls.load(p[0], p[1], root.caFile()));
+        java.time.Instant later = java.time.Instant.now().plusSeconds(3600);
+
+        Path crl = dir.resolve("chain.crl");
+        java.nio.file.Files.writeString(crl, inter.crl(later) + root.crl(later));
+        assertTrue(upWith(s, crl), "neither CRL lists anything in the chain");
+
+        java.nio.file.Files.writeString(crl, inter.crl(later) + root.crl(later, inter.ca().getSerialNumber()));
+        assertTrue(!upWith(s, crl), "the root's CRL lists the intermediate");
+
+        java.nio.file.Files.writeString(crl, root.crl(later));
+        assertTrue(!upWith(s, crl), "no CRL from the healer certificate's own issuer");
+    }
+
+    @Test
+    void clientTlsChecksTheCrlFileWhenGiven() throws Exception {
+        TestPki pki = new TestPki(TestPki.Alg.P384, dir);
+        Path[] p = pki.leaf("probe", false, PATIENT_ID);
+        dev.heals.ClientTls t = dev.heals.ClientTls.load(p[0], p[1], pki.caFile());
+        org.junit.jupiter.api.Assertions.assertThrows(dev.heals.HealsException.class, () -> t.crl(dir.resolve("missing.crl")));
+        Path crl = dir.resolve("ca.crl");
+        java.nio.file.Files.writeString(crl, pki.crl(java.time.Instant.now().plusSeconds(60)));
+        assertNotNull(t.crl(crl).healerId("spiffe://example.org/healer"));
     }
 }
