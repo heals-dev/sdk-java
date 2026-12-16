@@ -163,8 +163,11 @@ JSSE logs, through `java.util.logging`, a warning for each entry of the JDK's
 Status: v0, protocol 1.4 (the healer serves 1.3 and later). Not released yet.
 Compared with the Go SDK: certificates are ML-DSA-87 or ECDSA P-384 only (no
 RSA), ML-KEM-1024 alone is offered after the P-384 hybrid, a signal's kind,
-source and subject may not contain U+001F, and there is no example service
-yet.
+source and subject may not contain U+001F.
+
+A full example is `examples/checkout`: it reports payment failures and
+registers `open_circuit`; `tools/dev/sdk-demo-java.sh` in heals-dev/app runs
+it against a dev healer, which fixes it end to end.
 
 ## In this repository
 
@@ -175,6 +178,7 @@ yet.
 | `src/main/java/dev/heals/internal/v1` | Generated protocol code (protobuf-java, grpc-java), committed |
 | `proto/` | A copy of the protocol definition; `gen.sh` regenerates `internal/v1` with a pinned, checksummed protoc |
 | `src/test/resources/vectors.json` | The shared conformance vectors every heals probe and SDK must pass |
+| `examples/checkout` | A small service that heals a failing payment gateway (one source file: run it with `java`, see its top) |
 
 The protocol is defined in heals-dev/app (`protocol/`); `tools/sync-sdks.sh`
 there copies the definition and the vectors into each SDK repository (this
@@ -182,6 +186,7 @@ one isn't in its list yet). `./mvnw verify` builds and tests; `tools/ci.sh`
 runs the same checks as CI (`.github/workflows/ci.yml`, on every push and
 pull request and weekly; Dependabot proposes dependency and action updates):
 generated code up to date, the build with strict
-checksums and warnings as errors, the tests, and every resolved dependency
+checksums and warnings as errors, the tests, the example compiled against the
+build, and every resolved dependency
 checked against the OSV vulnerability database. The Maven wrapper downloads
 Maven 3.10.3 and checks its SHA-256 before use.

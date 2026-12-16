@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The checks CI runs: the generated protocol code is up to date, a build with
 # every compiler warning an error and strict checksums on every download, the
-# tests, and a known-vulnerability check of every resolved dependency
+# tests, the example compiled, and a known-vulnerability check of every resolved dependency
 # (runtime and test) against the OSV database (osv.dev; Maven ecosystem).
 #
 # OWASP dependency-check is not used: it downloads the whole NVD first, which
@@ -22,6 +22,10 @@ fi
 
 # -C: fail on any checksum mismatch from Maven Central.
 ./mvnw -B -C -Dmaven.compiler.failOnWarning=true clean verify
+
+# The example compiles against the build, warnings as errors.
+./mvnw -B -C -q dependency:build-classpath -Dmdep.includeScope=runtime -Dmdep.outputFile=target/classpath.txt >/dev/null
+javac -Xlint:all -Werror -d target/examples -cp "target/classes:$(cat target/classpath.txt)" examples/checkout/Checkout.java
 
 deps="$(mktemp)"
 trap 'rm -f "$deps"' EXIT
