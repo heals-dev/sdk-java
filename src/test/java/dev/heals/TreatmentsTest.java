@@ -28,13 +28,14 @@ class TreatmentsTest {
 
     FakeHealer healer;
     Treatments t;
+    Map<String, Admission.Key> keys;
     final AtomicLong mono = new AtomicLong();
     final List<Object> rolledBack = new CopyOnWriteArrayList<>();
 
     @BeforeEach
     void setUp() throws Exception {
         healer = new FakeHealer();
-        Map<String, Admission.Key> keys = dev.heals.internal.PinnedKeys.read(healer.writeKey(dir, "k"));
+        keys = dev.heals.internal.PinnedKeys.read(healer.writeKey(dir, "k"));
         Remedy r = Remedy.builder("restart").description("d").apply(p -> "u" + p.getOrDefault("n", ""))
                 .rollback(rolledBack::add).build();
         t = new Treatments(keys, Map.of("restart", r), 1000, Duration.ofSeconds(2), false, System.getLogger("test"));
@@ -119,5 +120,40 @@ class TreatmentsTest {
         mono.addAndGet(Treatments.UNDO_TTL.toNanos());
         handle(healer.sign(healer.step("checkout", "drop").setSessionId("s1").build(), "k"), "s1"); // prunes
         assertEquals(0, t.undoCount());
+    }
+
+    SignedEnvelope step(String remedy, String session) {
+        return healer.sign(healer.step("checkout", remedy).setSessionId(session).build(), "k");
+    }
+
+    @Test
+    void aRateLimitOfZeroRefusesEveryStep() {
+        Remedy r = Remedy.builder("restart").description("d").apply(p -> "u").rollback(rolledBack::add).build();
+        Treatments none = new Treatments(keys, Map.of("restart", r), 0, Duration.ofSeconds(2), false, System.getLogger("test"));
+        none.mono = mono::get;
+        TreatmentResult res = none.handle(() -> true, "checkout", "s1", step("restart", "s1"));
+        assertEquals(RejectReason.REJECT_REASON_RATE_LIMITED, res.getRejectReason());
+        assertEquals(0, none.undoCount());
+    }
+
+    @Test
+    void anApplyStoppedByItsOwnDeadlineCountsAsAChange() {
+        Remedy restart = Remedy.builder("restart").description("d").apply(p -> "u").rollback(rolledBack::add).build();
+        Remedy timesOut = Remedy.builder("times_out").description("d").reversibility(Reversibility.FORWARD_ONLY)
+                .apply(p -> {
+                    throw new java.util.concurrent.ExecutionException(new java.util.concurrent.TimeoutException("its own deadline"));
+                }).build();
+        Treatments e = new Treatments(keys, Map.of("restart", restart, "times_out", timesOut), 1000, Duration.ofSeconds(2), false,
+                System.getLogger("test"));
+        e.mono = mono::get;
+        TreatmentResult a = e.handle(() -> true, "checkout", "s1", step("restart", "s1"));
+        assertEquals(Outcome.OUTCOME_APPLIED, a.getOutcome());
+        TreatmentResult stopped = e.handle(() -> true, "checkout", "s2", step("times_out", "s2"));
+        assertEquals(Outcome.OUTCOME_FAILED, stopped.getOutcome());
+        // What the stopped apply did may stay: the older step is not undone under it.
+        e.undelivered(List.of(a));
+        assertTrue(rolledBack.isEmpty(), "rolled back under a stopped apply");
+        assertTrue(Treatments.stopped(new RuntimeException(new java.io.InterruptedIOException())));
+        assertTrue(!Treatments.stopped(new IllegalStateException("no luck")));
     }
 }

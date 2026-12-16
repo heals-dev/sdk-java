@@ -93,8 +93,11 @@ public final class Config {
             return this;
         }
 
-        /** Local rate limit (steps run or refused by validate); default 6. */
+        /** Local rate limit (steps run or refused by validate); default 6. 0 refuses every step. */
         public Builder maxTreatmentsPerMinute(int n) {
+            if (n < 0) {
+                throw new IllegalArgumentException("heals: maxTreatmentsPerMinute can't be negative");
+            }
             this.maxTreatmentsPerMinute = n;
             return this;
         }

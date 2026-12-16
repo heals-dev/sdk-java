@@ -83,7 +83,8 @@ final class Treatments {
             boolean killSwitch, Logger log) {
         this.keys = keys;
         this.remedies = remedies;
-        this.perMin = perMin > 0 ? perMin : 6;
+        // 0 is honoured: every step is refused rate_limited.
+        this.perMin = perMin >= 0 ? perMin : 6;
         this.timeoutNanos = (timeout != null && !timeout.isZero() && !timeout.isNegative() ? timeout : Duration.ofSeconds(10)).toNanos();
         this.log = log;
         this.kill.set(killSwitch);
@@ -260,8 +261,10 @@ final class Treatments {
                     return res.build();
                 }
             }
-            if (c.error instanceof InterruptedException) {
-                // Stopped short: what it did before may stay, so it counts as a change.
+            if (stopped(c.error)) {
+                // Stopped at a deadline (its interrupt, or one of its own):
+                // it didn't finish, and what it did before may stay, so it
+                // counts as a change and no older step is rolled back over it.
                 undoSeq++;
                 res.setOutcome(Outcome.OUTCOME_FAILED).setDetail(Text.error(c.error));
             } else if (c.error != null) {
@@ -273,6 +276,23 @@ final class Treatments {
         }
         res.setDurationMs((int) Math.min(Integer.MAX_VALUE, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
         return res.build();
+    }
+
+    /**
+     * Whether an apply's error says it was stopped short by a deadline or an
+     * interrupt rather than failing outright: an InterruptedException,
+     * InterruptedIOException, ClosedByInterruptException or TimeoutException,
+     * or one of those as a cause.
+     */
+    static boolean stopped(Throwable err) {
+        for (int depth = 0; err != null && depth < 16; err = err.getCause(), depth++) {
+            if (err instanceof InterruptedException || err instanceof java.io.InterruptedIOException
+                    || err instanceof java.nio.channels.ClosedByInterruptException
+                    || err instanceof java.util.concurrent.TimeoutException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
