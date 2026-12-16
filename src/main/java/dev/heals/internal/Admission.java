@@ -254,7 +254,9 @@ public final class Admission {
         }
         Instant issued = toInstant(step.getIssuedAt());
         Instant expires = toInstant(step.getExpiresAt());
-        return !now.isAfter(expires.plus(SKEW))
+        // The skew is taken off now, never added to expires_at: a signed step
+        // expiring at the end of time can't overflow the check, only fail it.
+        return !now.minus(SKEW).isAfter(expires)
                 && !issued.isAfter(now.plus(SKEW))
                 && Duration.between(issued, expires).compareTo(MAX_LIFETIME) <= 0
                 && (storeStarted == null || !issued.isBefore(storeStarted));

@@ -137,4 +137,25 @@ class ConformanceTest {
         }
         assertTrue(expects.contains("ok"));
     }
+
+    /** A step expiring at the end of time (or past what an Instant holds) is refused as expired, not an error. */
+    @Test
+    void anExpiryAtTheEndOfTimeIsRefusedNotThrown() {
+        java.time.Instant now = java.time.Instant.now();
+        for (long secs : new long[] {253402300799L, Long.MAX_VALUE}) {
+            dev.heals.internal.v1.TreatmentStep step = dev.heals.internal.v1.TreatmentStep.newBuilder()
+                    .setIssuedAt(com.google.protobuf.Timestamp.newBuilder().setSeconds(now.getEpochSecond()))
+                    .setExpiresAt(com.google.protobuf.Timestamp.newBuilder().setSeconds(secs))
+                    .build();
+            assertTrue(!Admission.fresh(step, now, null), "valid for far more than the maximum lifetime");
+        }
+        // Expiring right at the end of an Instant's range, issued a minute before: not past the skew, so only
+        // the lifetime decides.
+        java.time.Instant end = java.time.Instant.MAX;
+        dev.heals.internal.v1.TreatmentStep last = dev.heals.internal.v1.TreatmentStep.newBuilder()
+                .setIssuedAt(com.google.protobuf.Timestamp.newBuilder().setSeconds(end.getEpochSecond() - 60))
+                .setExpiresAt(com.google.protobuf.Timestamp.newBuilder().setSeconds(end.getEpochSecond()))
+                .build();
+        assertTrue(Admission.fresh(last, end.minusSeconds(30), null));
+    }
 }
