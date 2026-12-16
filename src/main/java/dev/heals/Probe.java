@@ -50,6 +50,10 @@ public final class Probe implements AutoCloseable {
     /** The identity the healer's certificate must carry, as a URI SAN, by default. */
     public static final String HEALER_ID = Tls.HEALER_ID;
 
+    /** The first and last instants a protobuf Timestamp holds: 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999999Z. */
+    static final Instant MIN_TIME = Instant.ofEpochSecond(-62135596800L);
+    static final Instant MAX_TIME = Instant.ofEpochSecond(253402300799L, 999_999_999);
+
     private final Config cfg;
     private final Map<String, Admission.Key> keys;
     private final Logger log;
@@ -236,7 +240,7 @@ public final class Probe implements AutoCloseable {
         Struct data = c.struct(s.data, 1);
         Instant at = s.at;
         // A time a Timestamp can't hold (years 1 to 9999) goes as now.
-        if (at == null || at.isBefore(Instant.parse("0001-01-01T00:00:00Z")) || !at.isBefore(Instant.parse("10000-01-01T00:00:00Z"))) {
+        if (at == null || at.isBefore(MIN_TIME) || at.isAfter(MAX_TIME)) {
             at = Instant.now();
         }
         byte[] id = new byte[16];

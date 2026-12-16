@@ -555,4 +555,38 @@ class ProbeTest {
     static com.google.protobuf.Timestamp ts(Instant t) {
         return com.google.protobuf.Timestamp.newBuilder().setSeconds(t.getEpochSecond()).setNanos(t.getNano()).build();
     }
+
+    @Test
+    void aSignalTimeATimestampCantHoldGoesAsNow() throws Exception {
+        start(b -> {});
+        Instant before = Instant.now().minusSeconds(1);
+        for (Instant at : new Instant[] {Instant.ofEpochSecond(253402300800L), Instant.ofEpochSecond(-62135596801L), Instant.MAX}) {
+            probe.signal(Signal.builder("log", "w").at(at).build());
+            com.google.protobuf.Timestamp ts = batch().getSignals(0).getTime();
+            assertTrue(ts.getSeconds() >= before.getEpochSecond() && ts.getSeconds() <= Instant.now().getEpochSecond() + 1, at.toString());
+        }
+        Instant past = Instant.parse("2001-02-03T04:05:06Z");
+        probe.signal(Signal.builder("log", "w").at(past).build());
+        assertEquals(past.getEpochSecond(), batch().getSignals(0).getTime().getSeconds(), "a time it can hold goes as given");
+    }
+
+    @Test
+    void smokeNoopTakesNoParamsAndChangesNothing() throws Exception {
+        Remedy smoke = Remedy.smokeNoop();
+        assertThrows(IllegalArgumentException.class, () -> smoke.validate.validate(Map.of("x", "y")));
+        smoke.validate.validate(Map.of());
+        Object undo = smoke.apply.apply(Map.of());
+        smoke.rollback.rollback(undo);
+        // End to end: the healer's smoke heal applies, with an undo ref, and rolls back.
+        start(b -> {}, smoke);
+        ready();
+        healer.treat(signed(healer.step("checkout", "smoke_noop")));
+        TreatmentResult r = result();
+        assertEquals(Outcome.OUTCOME_APPLIED, r.getOutcome(), r.getDetail());
+        healer.treat(signed(healer.step("checkout", "smoke_noop").setParams(FakeHealer.params(Map.of("x", "y")))));
+        assertEquals(RejectReason.REJECT_REASON_INVALID_PARAMS, result().getRejectReason());
+        healer.treat(signed(healer.step("checkout", "smoke_noop").setStepIndex(1000).setAction(Action.ACTION_ROLLBACK)
+                .setUndoRef(r.getUndoRef())));
+        assertEquals(Outcome.OUTCOME_ROLLED_BACK, result().getOutcome());
+    }
 }
