@@ -26,6 +26,7 @@ import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -70,6 +71,12 @@ public final class FakeHealer implements AutoCloseable {
     public volatile int heartbeatSeconds = 15;
     public volatile int maxBatchSize = 500;
     public volatile SSLSession lastPeer;
+    /** When cleared, heartbeats are not answered. */
+    public volatile boolean answerHeartbeats = true;
+    /** When set, the healer reads nothing after a Hello (it withholds HTTP/2 window). */
+    public volatile boolean stopReading;
+    /** How long the healer takes over each signal batch it reads. */
+    public volatile Duration readDelay = Duration.ZERO;
 
     private final Server server;
     private final AsymmetricCipherKeyPair signing;
@@ -215,10 +222,30 @@ public final class FakeHealer implements AutoCloseable {
     private final class Service extends ProbeLinkGrpc.ProbeLinkImplBase {
         @Override
         public StreamObserver<ProbeMessage> connect(StreamObserver<HealerMessage> o) {
-            return new StreamObserver<>() {
+            ServerCallStreamObserver<HealerMessage> call = (ServerCallStreamObserver<HealerMessage>) o;
+            call.disableAutoRequest();
+            call.request(1);
+            return new StreamObserver<ProbeMessage>() {
                 @Override
                 public void onNext(ProbeMessage m) {
                     received.add(m);
+                    try {
+                        handle(m);
+                    } finally {
+                        if (!stopReading) {
+                            call.request(1);
+                        }
+                    }
+                }
+
+                private void handle(ProbeMessage m) {
+                    if (m.hasSignals() && !readDelay.isZero()) {
+                        try {
+                            Thread.sleep(readDelay.toMillis());
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
                     synchronized (FakeHealer.this) {
                         switch (m.getBodyCase()) {
                             case HELLO -> {
@@ -249,7 +276,7 @@ public final class FakeHealer implements AutoCloseable {
                                 }
                             }
                             case HEARTBEAT -> {
-                                if (o == out) {
+                                if (o == out && answerHeartbeats) {
                                     o.onNext(HealerMessage.newBuilder().setHeartbeat(Heartbeat.newBuilder().setAt(ts(Instant.now()))).build());
                                 }
                             }

@@ -48,7 +48,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -150,6 +153,9 @@ public final class Link {
     private final SecureRandom random = new SecureRandom();
     private final ExecutorService workers;
     private final AtomicInteger inFlight = new AtomicInteger();
+    private final AtomicLong refused = new AtomicLong();
+    private final AtomicLong refusedUnsent = new AtomicLong();
+    private final ScheduledExecutorService timers;
 
     private final Object mu = new Object();
     // Guarded by mu.
@@ -214,6 +220,11 @@ public final class Link {
         if (cfg.maxPending <= 0) {
             cfg.maxPending = 64;
         }
+        this.timers = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "heals-link-timer");
+            t.setDaemon(true);
+            return t;
+        });
         this.workers = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "heals-treatment");
             t.setDaemon(true);
@@ -253,6 +264,7 @@ public final class Link {
             }
         }
         workers.shutdownNow();
+        timers.shutdownNow();
     }
 
     /** Buffers a signal; one over {@link #MAX_SIGNAL_BYTES} encoded is dropped and counted. */
@@ -690,7 +702,7 @@ public final class Link {
             if (closed) {
                 return;
             }
-            if (err instanceof Aged || (s.welcomedAt != 0 && System.nanoTime() - s.welcomedAt >= cfg.maxBackoff.toNanos())) {
+            if (err instanceof Aged || s.overdue || (s.welcomedAt != 0 && System.nanoTime() - s.welcomedAt >= cfg.maxBackoff.toNanos())) {
                 backoff = cfg.minBackoff;
             }
             Duration wait = (err instanceof Refused || err instanceof Flooded) ? cfg.maxBackoff : backoff;
@@ -731,18 +743,181 @@ public final class Link {
 
     private static final Object WAKE = new Object();
 
-    /** One connection: its stream, its events and its results queue (before 1.4). */
+    /** A treatment result waiting to be sent; done frees what it holds (its in-flight slot). */
+    record Queued(TreatmentResult res, Runnable done) {}
+
+    /**
+     * One session's treatment results until its main loop sends them. Once
+     * closed (the session ended) it takes nothing more to send: what is left,
+     * and the results of the session's steps still running, are handed on
+     * together by the last of those steps to finish (or by the session's end
+     * when none runs), so they can be rolled back newest first.
+     */
+    static final class Outbox {
+        private final List<Queued> items = new ArrayList<>();
+        private boolean closed;
+        private int refused; // busy refusals among items
+        private int running; // steps dispatched on this session that have not finished
+
+        synchronized void start() {
+            running++;
+        }
+
+        /** Queues the result of a step begun with start; once closed, the last step to finish gets what is left. */
+        synchronized List<Queued> finish(Queued it) {
+            running--;
+            items.add(it);
+            return leftover();
+        }
+
+        /** Ends a step begun with start whose result went elsewhere (kept, or none); like finish otherwise. */
+        synchronized List<Queued> end() {
+            running--;
+            return leftover();
+        }
+
+        private List<Queued> leftover() {
+            if (!closed || running > 0) {
+                return List.of();
+            }
+            return take();
+        }
+
+        /** No step of the session is running and no result waits to be sent. */
+        synchronized boolean idle() {
+            return running == 0 && items.isEmpty();
+        }
+
+        /** Queues a busy refusal unless MAX_REFUSALS_QUEUED already wait (or the session ended). */
+        synchronized boolean refusal(TreatmentResult r) {
+            if (closed || refused >= MAX_REFUSALS_QUEUED) {
+                return false;
+            }
+            refused++;
+            items.add(new Queued(r, () -> {}));
+            return true;
+        }
+
+        synchronized List<Queued> take() {
+            List<Queued> out = new ArrayList<>(items);
+            items.clear();
+            refused = 0;
+            return out;
+        }
+
+        /** Returns items taken but not sent to the front, for close to hand on. */
+        synchronized void putBack(List<Queued> back) {
+            items.addAll(0, back);
+        }
+
+        synchronized List<Queued> close() {
+            closed = true;
+            return leftover();
+        }
+    }
+
+    /** How many sent results a session keeps until they are confirmed; past it the oldest is forgotten. */
+    static final int MAX_UNCONFIRMED = 64;
+
+    /**
+     * The results a session sent (before protocol 1.4, which acknowledges
+     * them). A send returns once the message is queued, not received; but the
+     * healer reads the stream in order and answers every heartbeat, so its
+     * k-th answer means it has read the k-th heartbeat and every result sent
+     * before it. Those not confirmed so when the session ends are logged as
+     * possibly undelivered (not rolled back: the healer may have them).
+     */
+    static final class Unconfirmed {
+        long beats; // heartbeats sent
+        final AtomicLong heard = new AtomicLong(); // heartbeats answered
+        private final ArrayDeque<Sent> results = new ArrayDeque<>();
+
+        record Sent(TreatmentResult res, long beat) {}
+
+        synchronized void sent(TreatmentResult r) {
+            prune();
+            if (results.size() >= MAX_UNCONFIRMED) {
+                results.pollFirst();
+            }
+            results.addLast(new Sent(r, beats + 1));
+        }
+
+        synchronized boolean settled() {
+            prune();
+            return results.isEmpty();
+        }
+
+        synchronized List<TreatmentResult> left() {
+            prune();
+            return results.stream().map(Sent::res).toList();
+        }
+
+        private void prune() {
+            long h = heard.get();
+            while (!results.isEmpty() && results.peekFirst().beat() <= h) {
+                results.pollFirst();
+            }
+        }
+    }
+
+    /**
+     * Results that never went out: each logged when its step ran, then handed
+     * to the undelivered callback together; their slots are freed after that.
+     */
+    private void undelivered(List<Queued> items) {
+        try {
+            List<TreatmentResult> gone = new ArrayList<>();
+            for (Queued it : items) {
+                if (ran(it.res())) {
+                    log.log(Level.WARNING, "heals: treatment result not delivered: its session ended " + attrs(it.res()));
+                    gone.add(it.res());
+                }
+            }
+            if (!gone.isEmpty() && cfg.undelivered != null) {
+                cfg.undelivered.accept(gone);
+            }
+        } finally {
+            items.forEach(it -> it.done().run());
+        }
+    }
+
+    /** A step refused because MAX_TREATMENTS are in flight: labelled from its payload, nothing else read. */
+    static TreatmentResult busy(SignedEnvelope env, String session) {
+        Label.Of l = Label.read(env.getPayload().toByteArray());
+        return TreatmentResult.newBuilder()
+                .setTreatmentId(l.treatmentId()).setStepIndex(l.stepIndex())
+                .setOutcome(Outcome.OUTCOME_REJECTED).setRejectReason(RejectReason.REJECT_REASON_RATE_LIMITED)
+                .setSessionId(session).build();
+    }
+
+    /** Treatment steps in flight: running, or holding their slot until their result is sent or handed on. */
+    int inFlight() {
+        return inFlight.get();
+    }
+
+    /** Busy refusals dropped because MAX_REFUSALS_QUEUED already waited (the healer times the step out). */
+    long refusedUnsent() {
+        return refusedUnsent.get();
+    }
+
+    /** One connection: its stream, its events, its results and its timers. */
     private final class Session implements ClientResponseObserver<ProbeMessage, HealerMessage> {
         final LinkedBlockingQueue<Object> events = new LinkedBlockingQueue<>();
         final Object ready = new Object();
-        final ArrayDeque<TreatmentResult> outbox = new ArrayDeque<>();
+        final Outbox outbox = new Outbox();
+        final Unconfirmed conf = new Unconfirmed();
         volatile ClientCallStreamObserver<ProbeMessage> req;
         volatile boolean live = true;
         volatile Throwable ended;
         volatile long heard = System.nanoTime();
+        /** Set when the session ran a tenth past its maximum age and was cut, whatever it was doing. */
+        volatile boolean overdue;
+        volatile ScheduledFuture<?> hard;
         long welcomedAt;
         String id = "";
         ManagedChannel channel;
+        long hb;
+        long nextBeat;
 
         void wake() {
             events.offer(WAKE);
@@ -828,76 +1003,101 @@ public final class Link {
             send(m, cfg.sendTimeout.toNanos());
         }
 
+        /**
+         * The session is over: it takes nothing more, steps still waiting
+         * for the executor are refused (live is false), and what is left is
+         * handed on in one call once none of its steps runs; results sent but
+         * not confirmed are logged.
+         */
         void close() {
             end(null);
             if (current == this) {
                 current = null;
             }
-            List<TreatmentResult> left;
-            synchronized (outbox) {
-                left = new ArrayList<>(outbox);
-                outbox.clear();
+            ScheduledFuture<?> h = hard;
+            if (h != null) {
+                h.cancel(false);
             }
-            List<TreatmentResult> gone = new ArrayList<>();
-            for (TreatmentResult r : left) {
-                if (ran(r)) {
-                    log.log(Level.WARNING, "heals: treatment result not delivered: its session ended " + attrs(r));
-                    gone.add(r);
-                }
+            List<Queued> left = outbox.close();
+            if (!left.isEmpty()) {
+                // They may roll back: the link doesn't wait.
+                Thread t = new Thread(() -> undelivered(left), "heals-undelivered");
+                t.setDaemon(true);
+                t.start();
             }
-            handOn(gone);
+            for (TreatmentResult r : conf.left()) {
+                log.log(Level.WARNING, "heals: treatment result may not have reached the healer: its session ended before "
+                        + "the healer answered a later heartbeat " + attrs(r));
+            }
             if (channel != null) {
                 channel.shutdownNow();
             }
         }
 
-        /** A step's result: kept (1.4), queued while the session lives, else undelivered. */
-        void finished(TreatmentResult r) {
-            if (keepResult(r)) {
-                return;
-            }
-            synchronized (outbox) {
-                if (live) {
-                    if (!ran(r) && outbox.stream().filter(x -> !ran(x)).count() >= MAX_REFUSALS_QUEUED) {
-                        return; // dropped; the healer times the step out
-                    }
-                    outbox.add(r);
-                    wake();
-                    return;
-                }
-            }
-            if (ran(r)) {
-                log.log(Level.WARNING, "heals: treatment result not delivered: its session ended " + attrs(r));
-                handOn(List.of(r));
-            }
-        }
-
+        /**
+         * Runs a treatment step when a slot is free, else answers it REJECTED
+         * (rate_limited) at once. A step holds its slot until its result is
+         * sent, kept (1.4) or handed on as undelivered, so results waiting to
+         * go out are bounded by MAX_TREATMENTS.
+         */
         void dispatch(SignedEnvelope env) {
             String session = id;
             if (inFlight.incrementAndGet() > MAX_TREATMENTS) {
                 inFlight.decrementAndGet();
-                Label.Of l = Label.read(env.getPayload().toByteArray());
-                finished(TreatmentResult.newBuilder()
-                        .setTreatmentId(l.treatmentId()).setStepIndex(l.stepIndex())
-                        .setOutcome(Outcome.OUTCOME_REJECTED).setRejectReason(RejectReason.REJECT_REASON_RATE_LIMITED)
-                        .setSessionId(session).build());
+                // Refused inline: no thread per refusal, and never a wait.
+                long n = refused.incrementAndGet();
+                if (n == 1 || n % 100 == 0) {
+                    log.log(Level.WARNING, "heals: treatment refused: too many in flight patient=" + Text.log(cfg.patient)
+                            + " max=" + MAX_TREATMENTS + " refused=" + n);
+                }
+                TreatmentResult r = busy(env, session);
+                if (keepResult(r)) {
+                    return;
+                }
+                if (outbox.refusal(r)) {
+                    wake();
+                } else {
+                    refusedUnsent.incrementAndGet();
+                }
                 return;
             }
+            outbox.start();
+            Runnable free = inFlight::decrementAndGet;
             try {
                 workers.execute(() -> {
-                    TreatmentResult res;
+                    TreatmentResult res = null;
                     try {
                         res = cfg.treat != null
                                 ? cfg.treat.handle(() -> live, cfg.patient, session, env)
                                 : TreatmentResult.newBuilder().setOutcome(Outcome.OUTCOME_REJECTED)
                                         .setRejectReason(RejectReason.REJECT_REASON_UNKNOWN_REMEDY).build();
-                    } finally {
-                        inFlight.decrementAndGet();
+                    } catch (RuntimeException e) {
+                        log.log(Level.WARNING, "heals: treatment step failed in the executor: " + Text.error(e));
                     }
-                    finished(res.toBuilder().setSessionId(session).build());
+                    List<Queued> left;
+                    if (res == null) {
+                        free.run();
+                        left = outbox.end();
+                    } else {
+                        res = res.toBuilder().setSessionId(session).build();
+                        if (keepResult(res)) {
+                            free.run();
+                            left = outbox.end();
+                        } else {
+                            left = outbox.finish(new Queued(res, free));
+                            wake();
+                        }
+                    }
+                    if (!left.isEmpty()) {
+                        undelivered(left);
+                    }
                 });
             } catch (java.util.concurrent.RejectedExecutionException e) {
-                inFlight.decrementAndGet(); // the link is closing
+                free.run(); // the link is closing
+                List<Queued> left = outbox.end();
+                if (!left.isEmpty()) {
+                    undelivered(left);
+                }
             }
         }
 
@@ -962,7 +1162,16 @@ public final class Link {
             }
             id = w.getSessionId();
             welcomedAt = System.nanoTime();
+            heard = welcomedAt;
             setStatus("ready", id);
+            // A tenth past its maximum age the session ends, in flight or not
+            // and whatever it is doing: a send the peer drags out (a resend, a
+            // long flush) ends too, not only the loop below between them.
+            long maxAge = cfg.maxSessionAge.toNanos();
+            hard = timers.schedule(() -> {
+                overdue = true;
+                end(new Aged());
+            }, maxAge + maxAge / 10, TimeUnit.NANOSECONDS);
             List<Unacked> givenUp = new ArrayList<>();
             synchronized (mu) {
                 acks = acknowledges(w.getProtocolVersion());
@@ -974,29 +1183,36 @@ public final class Link {
             }
             givenUpResults(givenUp);
 
+            int maxBatch = w.getMaxBatchSize() > 0 ? Math.min(w.getMaxBatchSize(), 10_000) : 500;
+            hb = heartbeat(w).toNanos();
+            nextBeat = System.nanoTime() + hb;
+
             // Results kept from earlier sessions first, then the pending batches.
             sendUnacked();
             resendPending();
 
-            int maxBatch = w.getMaxBatchSize() > 0 ? Math.min(w.getMaxBatchSize(), 10_000) : 500;
-            long hb = heartbeat(w).toNanos();
             long flushEvery = cfg.flushEvery.toNanos();
             long nextFlush = System.nanoTime() + flushEvery;
-            long nextBeat = System.nanoTime() + hb;
-            long maxAge = cfg.maxSessionAge.toNanos();
             long agedAt = welcomedAt + maxAge - ThreadLocalRandom.current().nextLong(maxAge / 10 + 1);
-            long hardAt = welcomedAt + maxAge + maxAge / 10;
+            boolean aged = false;
 
             while (true) {
+                // Results first, whatever else is due.
                 sendOutbox();
                 sendUnacked();
                 long t = System.nanoTime();
-                if (t - hardAt >= 0 || (t - agedAt >= 0 && inFlight.get() == 0 && outboxEmpty())) {
+                aged = aged || t - agedAt >= 0;
+                // Past its maximum age the session ends as soon as nothing of it
+                // is in flight: no step running or result queued, none unconfirmed.
+                if (aged && outbox.idle() && conf.settled()) {
                     req.onCompleted();
                     throw new Aged();
                 }
-                long wait = Math.min(Math.min(nextFlush, nextBeat), Math.min(agedAt, hardAt)) - t;
-                Object ev = events.poll(Math.max(0, wait), TimeUnit.NANOSECONDS);
+                long until = Math.min(nextFlush, nextBeat);
+                if (!aged) {
+                    until = Math.min(until, agedAt);
+                }
+                Object ev = events.poll(Math.max(0, until - t), TimeUnit.NANOSECONDS);
                 if (closed) {
                     req.onCompleted();
                     return;
@@ -1004,16 +1220,10 @@ public final class Link {
                 if (ended != null) {
                     throw new IOException(Text.error(ended), ended);
                 }
-                if (ev instanceof HealerMessage m) {
-                    handle(m);
-                }
-                t = System.nanoTime();
-                if (t - nextBeat >= 0) {
-                    nextBeat = t + hb;
-                    if (t - heard > IDLE_HEARTBEATS * hb) {
-                        throw new IOException("nothing from the healer for " + TimeUnit.NANOSECONDS.toSeconds(t - heard) + " s");
-                    }
-                    send(ProbeMessage.newBuilder().setHeartbeat(Heartbeat.newBuilder().setAt(timestamp(now.get()))).build());
+                handle(ev);
+                drain();
+                if (beatDue()) {
+                    beat();
                     resendRetries();
                 }
                 boolean rel;
@@ -1024,43 +1234,86 @@ public final class Link {
                 if (rel) {
                     resendRetries();
                 }
-                if (t - nextFlush >= 0) {
-                    nextFlush = t + flushEvery;
+                if (System.nanoTime() - nextFlush >= 0) {
+                    nextFlush = System.nanoTime() + flushEvery;
                     flush(maxBatch);
                 }
             }
         }
 
-        boolean outboxEmpty() {
-            synchronized (outbox) {
-                return outbox.isEmpty();
+        boolean beatDue() {
+            return System.nanoTime() - nextBeat >= 0;
+        }
+
+        /** A heartbeat, unless nothing came from the healer for IDLE_HEARTBEATS intervals: then the session ends. */
+        void beat() throws IOException {
+            long t = System.nanoTime();
+            nextBeat = t + hb;
+            if (t - heard > IDLE_HEARTBEATS * hb) {
+                throw new IOException("nothing from the healer for " + TimeUnit.NANOSECONDS.toSeconds(t - heard) + " s");
+            }
+            send(ProbeMessage.newBuilder().setHeartbeat(Heartbeat.newBuilder().setAt(timestamp(now.get()))).build());
+            conf.beats++;
+        }
+
+        /**
+         * Between the batches of a flush or a resend: the healer's messages
+         * that came meanwhile, the queued results, and a heartbeat when one is
+         * due, so none of them waits for a long run of batches.
+         */
+        void between() throws IOException {
+            drain();
+            sendOutbox();
+            sendUnacked();
+            if (beatDue()) {
+                beat();
             }
         }
 
-        void handle(HealerMessage m) {
+        void drain() {
+            for (Object ev; (ev = events.poll()) != null; ) {
+                handle(ev);
+            }
+        }
+
+        void handle(Object ev) {
+            if (!(ev instanceof HealerMessage m)) {
+                return;
+            }
             switch (m.getBodyCase()) {
                 case RESULT_ACK -> resultAck(m.getResultAck());
+                case HEARTBEAT -> conf.heard.incrementAndGet();
                 case TREATMENT -> dispatch(m.getTreatment().getEnvelope());
-                default -> {} // heartbeats, acks (taken as they came), and what a newer healer adds
+                default -> {} // acks (taken as they came), and what a newer healer adds
             }
         }
 
+        /**
+         * Sends every queued treatment result. One whose send fails may or
+         * may not have reached the healer: it is logged, not handed on. The
+         * ones taken with it go back to the outbox, ahead of any queued since,
+         * for the session's end to hand on together.
+         */
         void sendOutbox() throws IOException {
-            while (true) {
-                TreatmentResult r;
-                synchronized (outbox) {
-                    r = outbox.pollFirst();
-                }
-                if (r == null) {
-                    return;
-                }
+            List<Queued> items = outbox.take();
+            for (int i = 0; i < items.size(); i++) {
+                Queued it = items.get(i);
+                IOException err = null;
                 try {
-                    send(ProbeMessage.newBuilder().setTreatmentResult(r).build());
+                    send(ProbeMessage.newBuilder().setTreatmentResult(it.res()).build());
                 } catch (IOException e) {
-                    if (ran(r)) {
-                        log.log(Level.WARNING, "heals: treatment result may not have reached the healer " + attrs(r));
+                    err = e;
+                }
+                it.done().run();
+                if (err != null) {
+                    if (ran(it.res())) {
+                        log.log(Level.WARNING, "heals: treatment result may not have reached the healer " + attrs(it.res()));
                     }
-                    throw e;
+                    outbox.putBack(items.subList(i + 1, items.size()));
+                    throw err;
+                }
+                if (ran(it.res())) {
+                    conf.sent(it.res());
                 }
             }
         }
@@ -1145,11 +1398,11 @@ public final class Link {
             sendBatches(batches, false);
         }
 
+        /** Sends pending batches, each decoded only as it goes out; between two, what between sends. */
         void sendBatches(List<byte[]> batches, boolean noIds) throws IOException {
             for (int i = 0; i < batches.size(); i++) {
                 if (i > 0) {
-                    sendOutbox();
-                    sendUnacked();
+                    between();
                 }
                 SignalBatch b = SignalBatch.parseFrom(batches.get(i));
                 if (noIds) {
@@ -1159,7 +1412,11 @@ public final class Link {
             }
         }
 
-        /** Sends what is buffered, in batches: at most the signals buffered when it started. */
+        /**
+         * Sends what is buffered, in batches: at most the signals buffered when
+         * it started, and between batches what between sends. While maxPending
+         * batches wait for an ack it sends none.
+         */
         void flush(int maxBatch) throws IOException {
             int left;
             synchronized (mu) {
@@ -1192,8 +1449,7 @@ public final class Link {
                 if (left <= 0) {
                     return;
                 }
-                sendOutbox();
-                sendUnacked();
+                between();
             }
         }
     }
