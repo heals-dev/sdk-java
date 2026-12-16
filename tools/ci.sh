@@ -32,7 +32,7 @@ query="$(grep -E '^\s+[^ :]+:[^ :]+:jar:' "$deps" | awk '{print $1}' | awk -F: '
   | jq -R -s -c 'split("\n") | map(select(length>0) | split(" ") | {package: {ecosystem: "Maven", name: .[0]}, version: .[1]}) | {queries: .}')"
 count="$(jq '.queries | length' <<<"$query")"
 [ "$count" -gt 0 ] || { echo "ci: no dependencies found to check"; exit 1; }
-answer="$(curl -sf --max-time 60 -H 'Content-Type: application/json' -d "$query" https://api.osv.dev/v1/querybatch)" \
+answer="$(curl -sf --max-time 60 --retry 4 --retry-all-errors --retry-delay 5 -H 'Content-Type: application/json' -d "$query" https://api.osv.dev/v1/querybatch)" \
   || { echo "ci: the OSV API could not be reached"; exit 1; }
 found="$(jq -r --argjson q "$query" '[.results | to_entries[] | select(.value.vulns != null and (.value.vulns | length) > 0)
   | "\($q.queries[.key].package.name) \($q.queries[.key].version): \([.value.vulns[].id] | join(", "))"] | .[]' <<<"$answer")"

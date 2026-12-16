@@ -31,7 +31,8 @@ central=https://repo1.maven.org/maven2
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 fetch() { # url sha256 out
-  curl -sfL -o "$3" "$1"
+  # Retries: Maven Central sometimes refuses a CI runner for a moment.
+  curl -sfL --retry 4 --retry-all-errors --retry-delay 5 -o "$3" "$1" || { echo "gen.sh: could not fetch $1"; exit 1; }
   echo "$2  $3" | shasum -a 256 -c - >/dev/null || { echo "gen.sh: checksum mismatch for $1"; exit 1; }
   chmod +x "$3"
 }
