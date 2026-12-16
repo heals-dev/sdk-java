@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
+import dev.heals.internal.v1.HealerMessage;
+import dev.heals.internal.v1.Heartbeat;
 import dev.heals.internal.v1.Outcome;
 import dev.heals.internal.v1.ProbeMessage;
 import dev.heals.internal.v1.Signal;
@@ -289,5 +291,39 @@ class SessionTest {
         int first = order.indexOf(ProbeMessage.BodyCase.SIGNALS);
         int last = order.lastIndexOf(ProbeMessage.BodyCase.SIGNALS);
         assertTrue(order.subList(first, last).contains(ProbeMessage.BodyCase.HEARTBEAT), "no heartbeat during the flush: " + order);
+    }
+
+    @Test
+    void aFloodedSessionWaitsTheMaximumBackoff() throws Exception {
+        Link.Config c = config();
+        c.maxBackoff = Duration.ofSeconds(2);
+        start(c);
+        ready();
+        long t0 = System.nanoTime();
+        for (int i = 0; i <= Link.MAX_HEALER_MESSAGES_PER_MINUTE; i++) {
+            healer.send(HealerMessage.newBuilder().setHeartbeat(Heartbeat.getDefaultInstance()).build());
+        }
+        await(() -> log.has("too many messages"), "the flood bound");
+        await(() -> healer.hellos.size() >= 2, "a reconnect");
+        long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        assertTrue(took >= 2000, "reconnected after " + took + " ms, not the maximum backoff");
+    }
+
+    @Test
+    void zeroDurationsTakeTheDefaults() {
+        Link.Config c = new Link.Config();
+        c.flushEvery = Duration.ZERO;
+        c.minBackoff = Duration.ZERO;
+        c.maxBackoff = Duration.ofSeconds(-1);
+        c.sendTimeout = null;
+        c.welcomeTimeout = Duration.ZERO;
+        c.maxSessionAge = Duration.ZERO;
+        new Link(c).close();
+        assertEquals(Duration.ofMillis(500), c.flushEvery);
+        assertEquals(Duration.ofMillis(500), c.minBackoff);
+        assertEquals(Duration.ofSeconds(30), c.maxBackoff);
+        assertEquals(Link.SEND_TIMEOUT, c.sendTimeout);
+        assertEquals(Link.WELCOME_TIMEOUT, c.welcomeTimeout);
+        assertEquals(Link.MAX_SESSION_AGE, c.maxSessionAge);
     }
 }

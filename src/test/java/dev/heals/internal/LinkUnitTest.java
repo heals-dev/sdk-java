@@ -115,6 +115,8 @@ class LinkUnitTest {
     void heartbeatIsBounded() {
         assertEquals(Duration.ofSeconds(1), Link.heartbeat(dev.heals.internal.v1.Welcome.newBuilder().setHeartbeatSeconds(1).build()));
         assertEquals(Duration.ofSeconds(60), Link.heartbeat(dev.heals.internal.v1.Welcome.newBuilder().setHeartbeatSeconds(100000).build()));
-        assertEquals(Duration.ofSeconds(15), Link.heartbeat(dev.heals.internal.v1.Welcome.getDefaultInstance()));
+        // 0 (unset) is taken as 1 s, as every heals SDK does; uint32's largest is capped, not read as negative.
+        assertEquals(Duration.ofSeconds(1), Link.heartbeat(dev.heals.internal.v1.Welcome.getDefaultInstance()));
+        assertEquals(Duration.ofSeconds(60), Link.heartbeat(dev.heals.internal.v1.Welcome.newBuilder().setHeartbeatSeconds(-1).build()));
     }
 }

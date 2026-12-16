@@ -220,6 +220,13 @@ public final class Link {
         if (cfg.maxPending <= 0) {
             cfg.maxPending = 64;
         }
+        // Zero, negative or unset durations take the defaults.
+        cfg.flushEvery = positive(cfg.flushEvery, Duration.ofMillis(500));
+        cfg.minBackoff = positive(cfg.minBackoff, Duration.ofMillis(500));
+        cfg.maxBackoff = positive(cfg.maxBackoff, Duration.ofSeconds(30));
+        cfg.sendTimeout = positive(cfg.sendTimeout, SEND_TIMEOUT);
+        cfg.welcomeTimeout = positive(cfg.welcomeTimeout, WELCOME_TIMEOUT);
+        cfg.maxSessionAge = positive(cfg.maxSessionAge, MAX_SESSION_AGE);
         this.timers = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "heals-link-timer");
             t.setDaemon(true);
@@ -230,6 +237,10 @@ public final class Link {
             t.setDaemon(true);
             return t;
         });
+    }
+
+    private static Duration positive(Duration d, Duration dflt) {
+        return d == null || d.isZero() || d.isNegative() ? dflt : d;
     }
 
     // ---- Public surface ---------------------------------------------------
@@ -585,10 +596,7 @@ public final class Link {
 
     /** The heartbeat interval a Welcome asks for, within 1 s and MAX_HEARTBEAT. */
     static Duration heartbeat(Welcome w) {
-        long s = w.getHeartbeatSeconds();
-        if (s <= 0) {
-            s = 15;
-        }
+        long s = Integer.toUnsignedLong(w.getHeartbeatSeconds());
         return Duration.ofSeconds(Math.max(1, Math.min(s, MAX_HEARTBEAT.toSeconds())));
     }
 
@@ -705,7 +713,10 @@ public final class Link {
             if (err instanceof Aged || s.overdue || (s.welcomedAt != 0 && System.nanoTime() - s.welcomedAt >= cfg.maxBackoff.toNanos())) {
                 backoff = cfg.minBackoff;
             }
-            Duration wait = (err instanceof Refused || err instanceof Flooded) ? cfg.maxBackoff : backoff;
+            // A flood ends the session from the reader (end), so the error the
+            // loop sees wraps it: the session's own reason is read too.
+            boolean flooded = err instanceof Flooded || s.ended instanceof Flooded;
+            Duration wait = (err instanceof Refused || flooded) ? cfg.maxBackoff : backoff;
             log.log(Level.DEBUG, "heals: healer link down; retry in " + wait.toMillis() + " ms: " + (err == null ? "" : Text.error(err)));
             try {
                 long jitter = ThreadLocalRandom.current().nextLong(wait.toNanos() / 4 + 1);
