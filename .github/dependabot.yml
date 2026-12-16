@@ -1,0 +1,16 @@
+# Proposes updates for the Maven dependencies and plugins (pom.xml) and the
+# pinned GitHub Actions. grpc and protobuf versions are also pinned in
+# gen.sh: an update to them needs ./gen.sh run with the new versions.
+version: 2
+updates:
+  - package-ecosystem: maven
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      maven:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
