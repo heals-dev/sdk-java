@@ -156,4 +156,121 @@ class TreatmentsTest {
         assertTrue(Treatments.stopped(new RuntimeException(new java.io.InterruptedIOException())));
         assertTrue(!Treatments.stopped(new IllegalStateException("no luck")));
     }
+
+    Treatments with(Duration timeout, int perMin, Remedy... rs) {
+        Map<String, Remedy> m = new java.util.HashMap<>();
+        for (Remedy r : rs) {
+            m.put(r.name(), r);
+        }
+        Treatments e = new Treatments(keys, m, perMin, timeout, false, System.getLogger("test"));
+        e.mono = mono::get;
+        return e;
+    }
+
+    static void uninterruptibly(java.util.concurrent.CountDownLatch l) {
+        while (true) {
+            try {
+                l.await();
+                return;
+            } catch (InterruptedException e) {
+                // a remedy that ignores its deadline
+            }
+        }
+    }
+
+    @Test
+    void aStepRefusedPastTheSessionCheckSpendsItsNonce() {
+        SignedEnvelope env = step("restart", "s1");
+        t.kill.set(true);
+        assertEquals(RejectReason.REJECT_REASON_KILL_SWITCH, handle(env, "s1").getRejectReason());
+        t.kill.set(false);
+        assertEquals(RejectReason.REJECT_REASON_REPLAY, handle(env, "s1").getRejectReason(), "not a second chance");
+    }
+
+    @Test
+    void stepsRefusedByValidateCountTowardsTheRateLimit() {
+        Remedy picky = Remedy.builder("picky").description("d").validate(p -> {
+            if (p.containsKey("bad")) {
+                throw new IllegalArgumentException("bad");
+            }
+        }).apply(p -> "u").rollback(rolledBack::add).build();
+        Treatments e = with(Duration.ofSeconds(2), 2, picky);
+        for (int i = 0; i < 2; i++) {
+            SignedEnvelope bad = healer.sign(healer.step("checkout", "picky").setSessionId("s1")
+                    .setParams(FakeHealer.params(Map.of("bad", "1"))).build(), "k");
+            assertEquals(RejectReason.REJECT_REASON_INVALID_PARAMS, e.handle(() -> true, "checkout", "s1", bad).getRejectReason());
+        }
+        assertEquals(RejectReason.REJECT_REASON_RATE_LIMITED, e.handle(() -> true, "checkout", "s1", step("picky", "s1")).getRejectReason());
+    }
+
+    @Test
+    void replaysCountTowardsTheLimitOnSignatureChecks() {
+        SignedEnvelope env = step("restart", "s1");
+        assertEquals(Outcome.OUTCOME_APPLIED, handle(env, "s1").getOutcome());
+        for (int i = 0; i < Treatments.MAX_BAD_SIGNATURES; i++) {
+            assertEquals(RejectReason.REJECT_REASON_REPLAY, handle(env, "s1").getRejectReason());
+        }
+        assertEquals(RejectReason.REJECT_REASON_RATE_LIMITED, handle(step("restart", "s1"), "s1").getRejectReason(),
+                "checked no more until the minute has passed");
+    }
+
+    @Test
+    void aValidateThatHangsRefusesItsStepWithinTheDeadline() {
+        Remedy hangs = Remedy.builder("hangs").description("d").validate(p -> Thread.sleep(60_000))
+                .apply(p -> "u").rollback(rolledBack::add).build();
+        Treatments e = with(Duration.ofMillis(200), 10, hangs);
+        long t0 = System.nanoTime();
+        assertEquals(RejectReason.REJECT_REASON_INVALID_PARAMS, e.handle(() -> true, "checkout", "s1", step("hangs", "s1")).getRejectReason());
+        assertTrue(System.nanoTime() - t0 < Duration.ofSeconds(5).toNanos());
+    }
+
+    @Test
+    void aLateRemedyKeepsItsUndoForTheHealer() throws Exception {
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        Remedy late = Remedy.builder("late").description("d").apply(p -> {
+            uninterruptibly(release);
+            return "late-undo";
+        }).rollback(rolledBack::add).build();
+        Treatments e = with(Duration.ofMillis(200), 10, late);
+        TreatmentResult r = e.handle(() -> true, "checkout", "s1", step("late", "s1"));
+        assertEquals(Outcome.OUTCOME_FAILED, r.getOutcome());
+        assertTrue(r.getDetail().startsWith("overran deadline"));
+        release.countDown();
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (e.undoCount() == 0 && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        TreatmentResult rb = e.handle(() -> true, "checkout", "s1", healer.sign(healer.step("checkout", "late").setSessionId("s1")
+                .setAction(dev.heals.internal.v1.Action.ACTION_ROLLBACK).setUndoRef(r.getUndoRef()).build(), "k"));
+        assertEquals(Outcome.OUTCOME_ROLLED_BACK, rb.getOutcome(), rb.getDetail());
+        assertEquals(List.of("late-undo"), rolledBack);
+    }
+
+    @Test
+    void anUndeliveredLateRemedyIsRolledBackAsItLandsUnlessAnotherStepRanMeanwhile() throws Exception {
+        for (boolean other : new boolean[] {false, true}) {
+            rolledBack.clear();
+            java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+            Remedy late = Remedy.builder("late").description("d").apply(p -> {
+                uninterruptibly(release);
+                return "late-undo";
+            }).rollback(rolledBack::add).build();
+            Remedy restart = Remedy.builder("restart").description("d").apply(p -> "u").rollback(rolledBack::add).build();
+            Treatments e = with(Duration.ofMillis(200), 10, late, restart);
+            TreatmentResult r = e.handle(() -> true, "checkout", "s1", step("late", "s1"));
+            assertEquals(Outcome.OUTCOME_FAILED, r.getOutcome());
+            e.undelivered(List.of(r));
+            if (other) {
+                // A step of the next session applied while it overran.
+                assertEquals(Outcome.OUTCOME_APPLIED, e.handle(() -> true, "checkout", "s2", step("restart", "s2")).getOutcome());
+            }
+            release.countDown();
+            Thread.sleep(500);
+            if (other) {
+                assertTrue(rolledBack.isEmpty(), "its undo would revert the later step");
+            } else {
+                assertEquals(List.of("late-undo"), rolledBack);
+            }
+        }
+    }
 }

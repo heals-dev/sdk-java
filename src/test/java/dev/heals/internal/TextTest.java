@@ -51,4 +51,20 @@ class TextTest {
         assertThrows(IllegalArgumentException.class, () -> Json.parse("[1] x"));
         assertThrows(IllegalArgumentException.class, () -> Json.parse("[".repeat(100) + "]".repeat(100)));
     }
+
+    @Test
+    void labelReadsAtMost32Fields() {
+        com.google.protobuf.ByteString.Output out = com.google.protobuf.ByteString.newOutput();
+        try {
+            com.google.protobuf.CodedOutputStream c = com.google.protobuf.CodedOutputStream.newInstance(out);
+            for (int i = 0; i < Label.MAX_FIELDS; i++) {
+                c.writeUInt32(15, 1); // an unknown field
+            }
+            c.writeString(1, "late-id");
+            c.flush();
+        } catch (java.io.IOException e) {
+            throw new AssertionError(e);
+        }
+        assertEquals("", Label.read(out.toByteString().toByteArray()).treatmentId(), "a 33rd field is not read");
+    }
 }

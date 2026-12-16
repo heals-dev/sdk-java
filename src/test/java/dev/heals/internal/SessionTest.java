@@ -326,4 +326,41 @@ class SessionTest {
         assertEquals(Link.WELCOME_TIMEOUT, c.welcomeTimeout);
         assertEquals(Link.MAX_SESSION_AGE, c.maxSessionAge);
     }
+
+    @Test
+    void aBatchThatOnlyReportsDropsIsSentOnceWithoutAnId() throws Exception {
+        healer.ackBatches = false;
+        Link.Config c = config();
+        Link l = new Link(c);
+        link = l;
+        l.drop();
+        l.start();
+        ProbeMessage m = healer.next(ProbeMessage::hasSignals, WAIT);
+        assertNotNull(m);
+        assertEquals(1, m.getSignals().getDropped());
+        assertEquals(0, m.getSignals().getBatchId());
+        assertEquals(0, l.stats().pending());
+        assertEquals(null, healer.next(ProbeMessage::hasSignals, Duration.ofMillis(500)), "never sent again");
+    }
+
+    @Test
+    void noNewBatchWhileMaxPendingWaitForAnAck() throws Exception {
+        healer.ackBatches = false;
+        Link.Config c = config();
+        c.maxPending = 2;
+        start(c);
+        ready();
+        for (int i = 0; i < 5; i++) {
+            link.enqueue(LinkUnitTest.sig("worker", "q" + i));
+            if (i < 2) {
+                assertNotNull(healer.next(ProbeMessage::hasSignals, WAIT), "batch " + i);
+            } else {
+                Thread.sleep(100);
+            }
+        }
+        assertEquals(null, healer.next(ProbeMessage::hasSignals, Duration.ofMillis(300)), "no third batch");
+        assertEquals(2, link.stats().pending());
+        assertEquals(3, link.stats().buffered(), "the rest wait in the buffer");
+        assertEquals(0, link.stats().dropped(), "nothing pending was given up");
+    }
 }
