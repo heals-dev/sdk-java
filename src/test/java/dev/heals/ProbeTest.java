@@ -273,9 +273,19 @@ class ProbeTest {
         assertThrows(HealsException.class, () -> probe.signal(Signal.builder("log", "w").data(Map.of("x", new Object())).build()));
         // Too large: dropped, and the count goes out with the next batch.
         probe.signal(Signal.builder("log", "w").data(Map.of("blob", "x".repeat(70 << 10))).build());
+        // A kind, source or subject far too large is charged first: dropped and counted, never copied.
+        probe.signal(Signal.builder("log", "w").subject("y".repeat(70 << 10) + "\u001f").build());
         probe.signal(Signal.builder("log", "w").subject("after").build());
-        SignalBatch b = batch();
-        assertEquals(1, b.getDropped());
+        // A flush between the calls may report a drop in a batch of its own.
+        long dropped = 0;
+        SignalBatch b;
+        do {
+            ProbeMessage m = healer.next(ProbeMessage::hasSignals, WAIT);
+            assertNotNull(m, "a signal batch");
+            b = m.getSignals();
+            dropped += b.getDropped();
+        } while (b.getSignalsCount() == 0);
+        assertEquals(2, dropped);
         assertEquals("after", b.getSignals(0).getSubject());
         // Unpaired surrogates and NUL go as U+FFFD.
         probe.signal(Signal.builder("log", "w").subject("a\uD800b\u0000").build());

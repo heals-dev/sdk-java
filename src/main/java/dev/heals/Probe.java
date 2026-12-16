@@ -222,13 +222,14 @@ public final class Probe implements AutoCloseable {
         if (s.kind == null || s.kind.isEmpty() || s.source == null || s.source.isEmpty()) {
             throw new HealsException("heals: a signal needs a kind and a source");
         }
-        // The fingerprint joins them with 0x1F: one inside would make two problems share it.
-        if ((s.kind + s.source + s.subject).indexOf('\u001f') >= 0) {
-            throw new HealsException("heals: a signal's kind, source and subject may not contain U+001F");
-        }
-        // The kind, source and subject are sent too: charged before they are copied.
+        // The kind, source and subject are sent too: charged before anything
+        // reads or copies them, so a huge one is dropped like huge data.
         Structs.Cleaner c = new Structs.Cleaner(Link.MAX_SIGNAL_BYTES, MAX_DATA_DEPTH);
         c.spend((long) s.kind.length() + s.source.length() + s.subject.length());
+        // The fingerprint joins them with 0x1F: one inside would make two problems share it.
+        if (s.kind.indexOf('\u001f') >= 0 || s.source.indexOf('\u001f') >= 0 || s.subject.indexOf('\u001f') >= 0) {
+            throw new HealsException("heals: a signal's kind, source and subject may not contain U+001F");
+        }
         String kind = Text.valid(s.kind);
         String source = Text.valid(s.source);
         String subject = Text.valid(s.subject);
